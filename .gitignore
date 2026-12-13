@@ -1,0 +1,8 @@
+.Renviron
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.quarto/
+*_files/
+*_cache/

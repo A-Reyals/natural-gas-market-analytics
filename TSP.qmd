@@ -1,0 +1,304 @@
+---
+title: "Regional gas balance and ledger checks"
+subtitle: "TSP  /  Operations and reconciliation  ·  Synthetic data"
+author: Ali Sachwani
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-location: left
+    toc-title: "In this report"
+    code-fold: true
+    code-summary: "Show R code"
+    code-copy: true
+    html-math-method: plain
+    theme: cosmo
+    grid:
+      body-width: 870px
+      sidebar-width: 230px
+      margin-width: 100px
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+<style>
+body{font-family:Calibri,'Segoe UI',sans-serif;color:#20364a;font-size:18px;line-height:1.52}
+main{border-top:5px solid #086d69}header#title-block-header{margin-bottom:1em}h1.title,h2{font-family:Georgia,serif;color:#132f48;letter-spacing:-.025em}h1.title{font-size:clamp(2rem,4vw,3.2rem);line-height:1.09;margin-top:.55em}h2{margin-top:1.6em}p.subtitle{color:#086d69;font-weight:600;font-size:1.08em}a,summary,#TOC .nav-link.active{color:#006c69!important}summary{font-size:.9rem}details{margin:.4em 0 .7em}.plotly.html-widget{height:auto!important}.source-note{color:#526675;font-size:.92rem;margin:.55em 0 1.5em}table{font-variant-numeric:tabular-nums;font-size:.95em}thead{background:#edf4f5}strong{color:#103e58}.cell-output-display{overflow-x:auto}#TOC{font-size:.94rem}#TOC .nav-link.active{border-color:#086d69!important} @media print{details,#TOC,.modebar{display:none}body{font-size:12pt}}
+</style>
+
+```{r}
+#| label: setup
+#| include: false
+Sys.setenv(TZ = 'UTC')
+library(plotly)
+source('analysis.R', local = TRUE)
+source('scenarios.R', local = TRUE)
+ink <- '#19384f'; teal <- '#007971'; amber <- '#b75017'; muted <- '#8194a6'
+pct <- function(x) sprintf('%.2f%%',100*x)
+f1 <- function(x) sprintf('%.1f', x)
+chart <- function(p, file, height = 340) {
+  p$height <- height
+  p |> plotly::layout(font=list(family='Calibri, Arial',size=14,color=ink),
+    margin=list(b=50,l=75,r=30,t=55), hovermode='closest',
+    legend=list(orientation='h',y=1.03,yanchor='bottom',x=0)) |>
+    plotly::config(displaylogo=FALSE, responsive=TRUE, scrollZoom=FALSE,
+      toImageButtonOptions=list(format='png',filename=file,scale=3))
+}
+```
+
+```{r}
+#| label: run-controls
+#| include: false
+d <- make_synthetic_data(); wk <- sort(unique(d$flows$week_ending))
+r <- run_pipeline(d, storage_tolerance_bcf=5, pnl_tolerance_usd=1)
+s <- r$storage; ex <- subset(s,exception); east <- subset(s,region=='East')
+last <- max(r$pnl$mark_date); pn <- subset(r$pnl,mark_date==last); bad <- subset(pn,status=='BREAK')
+stopifnot(nrow(ex)==1,nrow(bad)==1,sum(r$pnl$status=='BREAK')==1)
+# Counterfactual: illustrative assumptions, listed in the assumptions table.
+alt <- c('Line 1','Line 4')
+sc  <- outage_scenario(d$flows,'Line 2',wk[3],outage_weeks=2,cut_frac=0.6,recovery_weeks=2,alt_route=alt,headroom=0.10)
+sc0 <- outage_scenario(d$flows,'Line 2',wk[3],outage_weeks=2,cut_frac=0.6,recovery_weeks=2)
+im <- stock_impact(d,sc); im0 <- stock_impact(d,sc0)
+endv <- function(m,reg) m$delta_stock_bcf[m$region==reg & m$week_ending==max(wk)]
+lost <- 7*sum(sc$weekly$lost_bcfd); rer <- 7*sum(sc$weekly$rerouted_bcfd)
+stopifnot(abs(endv(im,'East')+endv(im,'South Central'))<1e-9, abs(endv(im,'Midwest'))<1e-9)
+pr <- pair_exceptions(s, d$flows, 5)
+cx <- correct_sign_reversals(d$ledger, r$pnl)
+re <- reconcile_pnl(d$positions, d$marks, cx$ledger, 1)
+reg <- control_register(r, re, cx$journal, pr, im, sc)
+stopifnot(all(re$status=='OK'), !any(pr$paired))
+```
+
+Three findings need an operator decision. All errors were planted in synthetic data to test the controls.
+
+- **East storage is `r f1(abs(ex$variance_bcf))` Bcf short.** Neither connected region shows an offsetting variance. Check local demand and inventory records first; the control cannot identify a unique cause. The exception stays open, and no balancing plug is posted.
+- **One short position was booked with the wrong sign.** A prepared journal correction of **USD `r format(round(cx$journal$adjustment_usd),big.mark=',')`** clears it: the retest reconciles all `r nrow(re)` position-weeks. Release it only after the booking is confirmed.
+- **East depends on one corridor.** In an illustrative 60% two-week outage of Line 2 with a two-week recovery, East ends **`r f1(-endv(im,'East'))` Bcf lower**. The alternative route through Midwest recovers only `r f1(rer)` of the `r f1(lost)` Bcf lost because its second leg has little headroom.
+
+## East storage falls short
+
+The weekly check starts with the prior Friday's reported inventory. Add seven days of production and net pipeline inflows, then subtract seven days of demand. The difference between the resulting estimate and the new report should stay within 5 billion cubic feet (Bcf) in either direction.
+
+```{r}
+#| label: storage-check
+p <- plot_ly() |>
+  add_lines(x=east$week_ending,y=east$expected_bcf,name='Expected',line=list(color=teal,dash='dot',width=3),hovertemplate='%{x|%d %b}: %{y:.2f} Bcf<extra>Expected</extra>') |>
+  add_lines(x=east$week_ending,y=east$storage_bcf,name='Reported',line=list(color=ink,width=2),hovertemplate='%{x|%d %b}: %{y:.2f} Bcf<extra>Reported</extra>') |>
+  add_markers(x=ex$week_ending,y=ex$storage_bcf,name='Exception',marker=list(color=amber,size=12),hovertemplate='%{x|%d %b}: %{y:.2f} Bcf<extra>Exception</extra>') |>
+  layout(xaxis=list(title='',tickformat='%d %b',nticks=5),yaxis=list(title='Storage (Bcf)'))
+chart(p,'01_east_storage')
+```
+
+::: {.source-note}
+Synthetic weekly reports, January–March 2026. The opening inventory has no prior observation. Hover for values; use the camera to export a chart.
+:::
+
+On **`r format(ex$week_ending,'%d %B')`**, East reported `r f1(ex$storage_bcf)` Bcf against an expected `r f1(ex$expected_bcf)` Bcf.
+
+## The balance bridge locates the gap
+
+The bridge follows both ends of Line 2 from the opening report to the closing report over the same nine weeks. East receives the gas and South Central sends it. Flows are daily averages (Bcf/d) multiplied by seven days per week.
+
+```{r}
+#| label: bridge
+b <- merge(balance_bridge(d,'East',wk[1],max(wk))[,c('step','bcf')],
+           balance_bridge(d,'South Central',wk[1],max(wk))[,c('step','bcf')],by='step',suffixes=c('_e','_s'),sort=FALSE)
+net <- subset(r$net_inflow, week_ending > wk[1])
+stopifnot(abs(sum(net$receipts_bcfd)-sum(net$deliveries_bcfd))<1e-9)
+knitr::kable(setNames(b,c('Bcf, 16 Jan – 13 Mar','East (receiver)','South Central (sender)')),digits=1,align='lrr')
+```
+
+East's unexplained residual over the window is `r f1(b$bcf_e[b$step=='Unexplained residual'])` Bcf, the sum of its weekly storage variances. Almost all of it comes from the flagged week. South Central's residual of `r f1(b$bcf_s[b$step=='Unexplained residual'])` Bcf is ordinary reporting noise. Across all five regions, pipeline receipts equal pipeline deliveries over the window, so gas is conserved.
+
+An isolated error in a transfer recorded symmetrically at both ends should leave a matching footprint: gas missing from one region's flows becomes surplus in the other. The pairing control compares each exception with every region connected to it in that week.
+
+```{r}
+#| label: pairing
+sv_u <- storage_vs_expected(r$balance, data.frame(week_ending=im$week_ending,region=im$region,storage_bcf=im$counterfactual_bcf),5)
+hit <- sc$weekly$week_ending[sc$weekly$cut_frac>0]  # outage and recovery weeks only
+pu <- subset(pair_exceptions(sv_u, d$flows, 5), region=='East' & week_ending %in% hit)
+tab <- rbind(transform(pr, case='Planted East exception'), transform(pu, case='Test: unrecorded Line 2 outage'))
+knitr::kable(data.frame(Case=tab$case, Week=format(tab$week_ending,'%d %b'), `East variance`=tab$variance_bcf,
+  Counterparty=tab$counterparty, `Counterparty variance`=tab$counter_variance_bcf, Offset=tab$offset_bcf,
+  Paired=ifelse(tab$paired,'Yes','No'), check.names=FALSE), digits=1, align='llrlrrl')
+```
+
+The test rows assume the Line 2 outage below happened but never reached the flow ledger. In each flagged week, both endpoints breach tolerance with opposite signs and net to near zero, so the control pairs them. The last recovery week moves less than 5 Bcf and is not flagged. The planted East exception has no such partner, so check East demand metering and the storage report first.
+
+## Pipeline flows balance across regions
+
+South Central was the largest net shipper in the final week. Each pipeline delivery has a matching receipt in another region, so flows must sum to zero across this closed network. That checks the accounting, but cannot rule out a missing pipeline.
+
+```{r}
+#| label: regional-flows
+f <- subset(r$net_inflow,week_ending==last)
+f <- f[order(f$net_inflow_bcfd),]; z <- as.numeric(f$net_inflow_bcfd)
+stopifnot(abs(sum(z))<1e-8)
+p <- plot_ly(x=z,y=factor(f$region,levels=f$region),type='bar',orientation='h',
+  text=sprintf('%+.2f',z),textposition='outside',cliponaxis=FALSE,
+  marker=list(color=ifelse(z>0,teal,muted)),hovertemplate='%{y}: %{x:.2f} Bcf/d<extra></extra>') |>
+  layout(xaxis=list(title='Net inflow (Bcf/day)',range=range(z)*1.47),yaxis=list(title='',automargin=TRUE))
+chart(p,'02_net_pipeline_flows',300)
+```
+
+::: {.source-note}
+Synthetic daily averages for five regions, week ending `r last`. Negative means net shipments out. Positive means net receipts.
+:::
+
+## Counterfactual: a Line 2 outage
+
+```{r}
+#| label: share
+#| include: false
+l2 <- sum(d$flows$flow_bcfd[d$flows$pipeline=='Line 2' & d$flows$week_ending>wk[1]])
+er <- sum(net$receipts_bcfd[net$region=='East'])
+```
+
+Line 2 carries `r sprintf('%.0f%%',100*l2/er)` of East's pipeline receipts. The counterfactual reruns the observed weeks with a partial outage of that corridor. Every value below is an illustrative assumption, not an engineering estimate.
+
+```{r}
+#| label: assumptions
+cap <- sc$capacity
+knitr::kable(data.frame(Assumption=c('Corridor','Outage','Recovery','Alternative route','Route capacity','Production and demand','Not modeled'),
+  Value=c('Line 2, South Central → East',
+          sprintf('60%% reduction in observed flow, weeks ending %s and %s', format(wk[3],'%d %b'), format(wk[4],'%d %b')),
+          sprintf('Linear: 40%% then 20%% cut, weeks ending %s and %s; normal from %s', format(wk[5],'%d %b'), format(wk[6],'%d %b'), format(wk[7],'%d %b')),
+          'Line 1 (South Central → Midwest), then Line 4 (Midwest → East)',
+          sprintf('110%% of each full-sample peak (hindsight assumption): Line 1 %.2f, Line 4 %.2f Bcf/d', cap$capacity_bcfd[cap$pipeline=='Line 1'], cap$capacity_bcfd[cap$pipeline=='Line 4']),
+          'Held at observed values; storage absorbs every change',
+          'Storage deliverability or capacity limits, linepack, fuel, prices, other routes')))
+```
+
+The outage removes `r f1(lost)` Bcf from East's receipts, and reroutes cover only `r f1(rer)` Bcf. Midwest passes the rerouted gas straight through, so its stock does not change. Gas that cannot reach East stays in South Central storage, so South Central gains exactly what East loses.
+
+```{r}
+#| label: stock-impact
+e1 <- subset(im,region=='East'); s1 <- subset(im,region=='South Central')
+e0 <- subset(im0,region=='East'); s0 <- subset(im0,region=='South Central')
+ht <- '%{x|%d %b}: %{y:+.1f} Bcf<extra>%{fullData.name}</extra>'
+p <- plot_ly() |>
+  add_lines(x=e0$week_ending,y=e0$delta_stock_bcf,name='East, no reroute',line=list(color=amber,dash='dot',width=2),hovertemplate=ht) |>
+  add_lines(x=e1$week_ending,y=e1$delta_stock_bcf,name='East, with reroute',line=list(color=amber,width=3),hovertemplate=ht) |>
+  add_lines(x=s0$week_ending,y=s0$delta_stock_bcf,name='South Central, no reroute',line=list(color=teal,dash='dot',width=2),hovertemplate=ht) |>
+  add_lines(x=s1$week_ending,y=s1$delta_stock_bcf,name='South Central, with reroute',line=list(color=teal,width=3),hovertemplate=ht) |>
+  layout(xaxis=list(title='',tickformat='%d %b',nticks=6),yaxis=list(title='Change vs reported stock (Bcf)',zeroline=TRUE,zerolinecolor=muted),
+    shapes=list(list(type='rect',xref='x',yref='paper',x0=wk[2],x1=wk[6],y0=0,y1=1,fillcolor='#edf4f5',line=list(width=0),layer='below')))
+chart(p,'04_outage_stock_impact',360)
+```
+
+::: {.source-note}
+Counterfactual on synthetic data: cumulative end-of-week stock relative to the reported path. Shaded weeks carry outage or recovery flows. The two endpoints mirror each other because gas is conserved; other regions are unchanged.
+:::
+
+```{r}
+#| label: impact-table
+fe <- function(m,reg,col) m[[col]][m$region==reg & m$week_ending==max(wk)]
+knitr::kable(data.frame(Region=c('East (receiver)','South Central (sender)','Midwest (transit)'),
+  `Reported, 13 Mar`=c(fe(im,'East','reported_bcf'),fe(im,'South Central','reported_bcf'),fe(im,'Midwest','reported_bcf')),
+  `Change, no reroute`=c(endv(im0,'East'),endv(im0,'South Central'),endv(im0,'Midwest')),
+  `Change, with reroute`=c(endv(im,'East'),endv(im,'South Central'),endv(im,'Midwest')),
+  `Counterfactual, 13 Mar`=c(fe(im,'East','counterfactual_bcf'),fe(im,'South Central','counterfactual_bcf'),fe(im,'Midwest','counterfactual_bcf')),
+  check.names=FALSE), digits=1, align='lrrrr')
+```
+
+East's closing stock falls `r sprintf('%.1f%%',-100*endv(im,'East')/fe(im,'East','reported_bcf'))` below the reported path. With demand held fixed, the loss appears as extra withdrawals. The table shows the stock effect, not whether East storage can physically deliver that much gas.
+
+## Alternative-route limits
+
+The reroute carries only what both legs can absorb. Spare capacity is the assumed capacity minus each week's observed flow, and the tighter leg sets the limit.
+
+```{r}
+#| label: route-limits
+w <- sc$weekly; ww <- w[w$week_ending>wk[1] & w$week_ending<=wk[7],]
+spare_leg <- function(p) sc$capacity$capacity_bcfd[sc$capacity$pipeline==p] - d$flows$flow_bcfd[d$flows$pipeline==p][order(d$flows$week_ending[d$flows$pipeline==p])]
+bind <- ifelse(spare_leg('Line 4') <= spare_leg('Line 1'), 'Line 4', 'Line 1')[w$cut_frac>0]
+p <- plot_ly(x=ww$week_ending) |>
+  add_bars(y=ww$rerouted_bcfd,name='Rerouted via Midwest',marker=list(color=teal),hovertemplate='%{x|%d %b}: %{y:.2f} Bcf/d<extra>Rerouted</extra>') |>
+  add_bars(y=ww$unserved_bcfd,name='Not replaced',marker=list(color=amber),hovertemplate='%{x|%d %b}: %{y:.2f} Bcf/d<extra>Not replaced</extra>') |>
+  add_lines(y=ww$spare_bcfd,name='Route spare capacity',line=list(color=ink,dash='dot',width=2),hovertemplate='%{x|%d %b}: %{y:.2f} Bcf/d<extra>Spare</extra>') |>
+  layout(barmode='stack',xaxis=list(title='',tickformat='%d %b'),yaxis=list(title='Line 2 volume lost (Bcf/day)'))
+chart(p,'05_route_limits',320)
+```
+
+::: {.source-note}
+Counterfactual weekly averages with illustrative capacities at 110% of observed maxima. Bar height is the Line 2 volume lost; the dotted line is spare capacity on the tighter route leg.
+:::
+
+`r if (all(bind=='Line 4')) 'Line 4 (Midwest → East) is the tighter leg in every affected week,' else sprintf('Line 4 is the tighter leg in %d of %d affected weeks,', sum(bind=='Line 4'), length(bind))` so adding headroom on Line 1 alone would deliver nothing more to East.
+
+## Corridor volume stress
+
+The stress test keeps the same start, two-week recovery and route but varies the cut depth and duration. Each cell is East's stock change by 13 March.
+
+```{r}
+#| label: stress
+g <- stress_grid(d,'Line 2',wk[3],cut_fracs=c(.25,.5,.75,1),durations=c(1,2,4),recovery_weeks=2,alt_route=alt,headroom=.10)
+stopifnot(all(abs(g$destination_bcf+g$origin_bcf)<1e-9))
+m <- reshape(g[,c('cut_frac','outage_weeks','destination_bcf')],idvar='cut_frac',timevar='outage_weeks',direction='wide')
+names(m) <- c('Cut',paste(sort(unique(g$outage_weeks)),'week(s)'))
+m$Cut <- sprintf('%.0f%%',100*m$Cut)
+for (j in 2:ncol(m)) m[[j]] <- sprintf('%.1f', m[[j]])
+rr <- tapply(g$rerouted_bcf,g$outage_weeks,max)
+m <- rbind(m, c('Maximum reroute', sprintf('%.1f', rr)))
+knitr::kable(m, align='lrrr', row.names=FALSE, caption='East stock change by 13 March (Bcf); South Central gains the same amount.')
+```
+
+From a 50% cut upward, the reroute is at its ceiling in every duration, so each additional percentage point of outage lands almost entirely on East storage. A full four-week cut reaches `r f1(min(g$destination_bcf))` Bcf. Duration matters as much as depth, so recovery timing drives the storage outcome.
+
+## A sign error changes the book result
+
+For a fixed position, weekly profit or loss (P&L) equals signed volume times the change in its valuation price. On `r last`, the price fell for `r bad$position_id`. A short position gains when the price falls. The ledger instead recorded an equal loss.
+
+```{r}
+#| label: reconcile
+p <- plot_ly() |>
+  add_bars(x=pn$position_id,y=pn$computed_pnl_usd,name='Calculated',marker=list(color=teal),text=sprintf('%+.0f',pn$computed_pnl_usd),textposition='outside',hovertemplate='%{x}: $%{y:,.2f}<extra>Calculated</extra>') |>
+  add_bars(x=pn$position_id,y=pn$ledger_pnl_usd,name='Ledger',marker=list(color=ifelse(pn$status=='BREAK',amber,muted)),text=sprintf('%+.0f',pn$ledger_pnl_usd),textposition='outside',hovertemplate='%{x}: $%{y:,.2f}<extra>Ledger</extra>') |>
+  layout(barmode='group',xaxis=list(title=''),yaxis=list(title='Weekly P&L (USD)',range=range(c(pn$ledger_pnl_usd,pn$computed_pnl_usd))*1.45))
+chart(p,'03_ledger_check')
+```
+
+::: {.source-note}
+Synthetic open positions at `r last`. The orange ledger entry differs from calculated P&L by more than USD 1. All `r sum(r$pnl$mark_date<last)` earlier position-weeks reconciled.
+:::
+
+```{r}
+#| label: audit-table
+calc <- round(pn$computed_pnl_usd); ledger <- round(pn$ledger_pnl_usd)
+knitr::kable(data.frame(Position=c(pn$position_id,'Total'),Calculated=c(calc,sum(calc)),
+ Ledger=c(ledger,sum(ledger)),Correction=c(calc-ledger,sum(calc-ledger))),format.args=list(big.mark=','))
+```
+
+This check covers open positions only, with no fees, new trades or realized gains.
+
+## Exception controls, correction and retest
+
+The proposed journal is tested on a copy of the ledger. It reverses only breaks diagnosed as sign reversals. A successful retest does not authorize posting. Missing entries and unexplained differences are never corrected automatically because they need the trade ticket.
+
+```{r}
+#| label: journal
+j <- cx$journal
+knitr::kable(data.frame(Position=j$position_id, `Mark date`=format(j$mark_date), `Ledger before`=round(j$ledger_before_usd),
+  Adjustment=round(j$adjustment_usd), `Ledger after`=round(j$ledger_after_usd), Retest=sprintf('%d of %d OK', sum(re$status=='OK'), nrow(re)),
+  check.names=FALSE), format.args=list(big.mark=','), align='llrrrl')
+```
+
+The register records each control, its tolerance, the result and what closes it. A control closes only after a rerun passes, not when a correction is posted.
+
+```{r}
+#| label: register
+knitr::kable(reg[,c('id','control','tolerance','result','status','action','retest')],
+  col.names=c('ID','Control','Tolerance','Result','Status','Next action','Closes when'))
+```
+
+**Next steps:** Confirm the short flag on `r bad$position_id` against the original booking, then release the journal. Keep East open until a storage revision or demand evidence brings its variance within 5 Bcf. Prioritize a contingency plan for Line 2; Line 4 headroom, not Line 1, limits the fallback.
+
+The network excludes fuel use, cross-border movements and changes in pipeline inventory. Scenario capacities and outage profiles are assumptions applied to synthetic data. They are not forecasts and describe no real facility.
+
+## Scope and reproduction
+
+This synthetic case illustrates Ali Sachwani's regional balance and reconciliation work on a three-person university project. The example was rebuilt with AI assistance. It contains no original trade records or licensed market data.
+
+Open `TSP.Rproj` in RStudio and render `TSP.qmd` with Quarto. The core calculations use `analysis.R`; the bridge, outage counterfactual, pairing and control functions are in `scenarios.R`. Run `tests.R` and `tests_scenarios.R` with `Rscript --vanilla`. The report also uses knitr, rmarkdown and Plotly. The rendered HTML needs no companion files.
